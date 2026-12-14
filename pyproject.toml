@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,7 @@ name = "ham10000-multimodal-mlops"
 version = "0.1.0"
 description = "Multimodal skin lesion classification (HAM10000) fusing ConvNeXt-Tiny image features with clinical tabular metadata, with an end-to-end MLOps pipeline."
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 dependencies = [
     "numpy",
     "pandas>=2.1.0,<3.0",

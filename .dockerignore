@@ -1,0 +1,28 @@
+# Docker build context filter (repo root). Keeps images small and free of data/secrets.
+.git
+.github
+.venv
+venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+.ipynb_checkpoints
+.gradio
+notebooks
+tests
+data
+mlruns
+mlartifacts
+mlflow.db
+wandb
+monitoring/reports
+.env
+.env.*
+
+# Training checkpoints / baselines are not needed for ONNX serving.
+artifacts/**/*.pt
+artifacts/**/*.ckpt
+artifacts/**/production_logs.parquet
+artifacts/image_only
+artifacts/tabular_lgbm
