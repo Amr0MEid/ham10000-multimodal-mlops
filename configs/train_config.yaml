@@ -41,27 +41,15 @@ augmentation:                             # train split only; val/test = Resize 
     contrast_limit: 0.1
 
 model:
-  image_backbone:
-    name: "convnext_tiny"
-    pretrained: true
-    drop_path_rate: 0.1
-    feature_dim: 768        # ConvNeXt-Tiny pooled embedding size
-    freeze_epochs: 0        # optionally freeze backbone for first N epochs
-
-  tabular_mlp:
-    hidden_dims: [64, 32]
-    out_dim: 32
-    dropout: 0.2
-    use_batchnorm: true
-
-  fusion:
-    type: "gated"           # gated fusion of image + tabular embeddings
-    hidden_dim: 256
-    dropout: 0.3
-
-  head:
-    num_classes: 7
-    dropout: 0.3
+  backbone: "convnext_tiny"      # timm model name
+  pretrained: true                # ImageNet weights (unit tests force pretrained=False)
+  drop_path_rate: 0.1             # stochastic depth inside ConvNeXt
+  tab_hidden_dim: 64              # TabularMLP hidden width
+  tab_out_dim: 32                 # TabularMLP output embedding size
+  fusion_dim: 256                 # GatedFusion output size
+  dropout: 0.3                    # tabular MLP / fusion / classifier head
+  num_classes: 7                  # == len(data_config.classes)
+  freeze_backbone_epochs: 0       # optionally freeze backbone for the first N epochs
 
 training:
   epochs: 20
@@ -75,12 +63,11 @@ training:
 optimizer:
   name: "adamw"
   weight_decay: 0.05
-  # Differential learning rates: small LR for pretrained backbone,
-  # larger LR for randomly-initialised tabular MLP / fusion / head.
+  # Differential learning rates (MultimodalLesionNet.get_param_groups):
+  # small LR for the pretrained backbone, larger LR for the randomly-initialised
+  # tabular MLP + gated fusion + classifier head. Norm/bias params get no weight decay.
   lr:
     backbone: 1.0e-5
-    tabular: 1.0e-3
-    fusion: 1.0e-3
     head: 1.0e-3
 
 scheduler:
@@ -89,21 +76,42 @@ scheduler:
   min_lr: 1.0e-7
 
 loss:
-  name: "focal"             # "focal" | "weighted_ce"
-  focal:
-    gamma: 2.0
-    use_class_weights: true
-  weighted_ce:
-    class_weight_strategy: "inverse_sqrt_freq"   # "inverse_freq" | "inverse_sqrt_freq"
-    label_smoothing: 0.0
+  type: "focal"                   # "focal" | "weighted_ce"
+  focal_gamma: 2.0                # focal only; gamma=0 reduces to (weighted) CE
+  use_class_weights: true         # alpha (focal) / weight (weighted_ce) from train labels
+  class_weight_strategy: "inverse_sqrt_freq"   # "inverse_freq" | "inverse_sqrt_freq" | "effective_num"
+  label_smoothing: 0.0            # weighted_ce only
+
+baseline:
+  tabular_lightgbm:               # tabular-only benchmark (TabularLightGBMBaseline)
+    enabled: true
+    early_stopping_rounds: 50
+    params:
+      n_estimators: 500
+      learning_rate: 0.05
+      num_leaves: 31
+      min_child_samples: 20
+      subsample: 0.8
+      subsample_freq: 1
+      colsample_bytree: 0.8
+      reg_lambda: 1.0
+      class_weight: "balanced"
+      n_jobs: -1
+  image_only:                     # image-only benchmark (ImageOnlyConvNeXt)
+    enabled: true
+    backbone: "convnext_tiny"
+    pretrained: true
+    drop_path_rate: 0.1
+    dropout: 0.3
+    use_same_training_config: true   # same optimizer/scheduler/loss as multimodal
 
 calibration:
   enabled: true
   method: "temperature_scaling"
   fit_on: "val"
-  max_iter: 50
+  n_bins: 15                      # ECE / reliability diagrams
+  max_iter: 100                   # LBFGS iterations for temperature fitting
   lr: 0.01
-  n_bins: 15                # for ECE / reliability diagrams
 
 export:
   onnx:

@@ -1,6 +1,7 @@
-"""Offline shape / dtype / alignment tests for the multimodal feature pipeline.
+"""Offline shape / dtype / alignment tests for the multimodal feature pipeline and models.
 
 Synthetic DataFrames + tiny JPEGs in ``tmp_path`` only; nothing under ``data/`` is used.
+All timm backbones are built with ``pretrained=False`` (no network access).
 """
 
 from __future__ import annotations
@@ -11,7 +12,10 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+import torch.nn.functional as F
+import yaml
 from PIL import Image
+from torch import nn
 from torch.utils.data import DataLoader
 
 from src.features.augmentations import build_transforms, build_transforms_from_config
@@ -25,6 +29,10 @@ from src.features.config import (
 )
 from src.features.dataset import NO_LABEL, MultimodalDataset, compute_class_weights
 from src.features.tabular_prep import NotFittedError, TabularPreprocessor
+from src.models.baselines import ImageOnlyConvNeXt, TabularLightGBMBaseline
+from src.models.calibration import TemperatureScaler, compute_ece, negative_log_likelihood
+from src.models.losses import FocalLoss, build_loss
+from src.models.multimodal import GatedFusion, MultimodalLesionNet
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NUM_CLASSES = 7
@@ -352,3 +360,372 @@ def test_config_mismatch_detected() -> None:
 
     with pytest.raises(ConfigMismatchError, match="image_size"):
         check_alignment(FeatureConfig(image_size=256), DataConfig(image_size=224))
+
+
+# =========================================================================== #
+# Stage 4: models, losses, calibration, baselines (pretrained=False, offline)
+# =========================================================================== #
+TAB_DIM = 12
+FUSION_DIM = 32
+MODEL_IMAGE_SIZE = 64  # ConvNeXt stride 32 -> 2x2 feature map
+CONVNEXT_TINY_DIM = 768
+
+
+def _load_train_config() -> dict:
+    with (REPO_ROOT / "configs" / "train_config.yaml").open(encoding="utf-8") as fh:
+        return yaml.safe_load(fh)
+
+
+@pytest.fixture(scope="module")
+def mm_model() -> MultimodalLesionNet:
+    torch.manual_seed(0)
+    return MultimodalLesionNet(
+        num_tabular_features=TAB_DIM,
+        num_classes=NUM_CLASSES,
+        pretrained=False,
+        fusion_dim=FUSION_DIM,
+        tab_hidden_dim=16,
+        tab_out_dim=8,
+        dropout=0.1,
+    )
+
+
+@pytest.fixture(scope="module")
+def image_only_model() -> ImageOnlyConvNeXt:
+    torch.manual_seed(0)
+    return ImageOnlyConvNeXt(num_classes=NUM_CLASSES, pretrained=False, dropout=0.1)
+
+
+def _model_batch(batch_size: int = 2) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    g = torch.Generator().manual_seed(1)
+    images = torch.randn(batch_size, 3, MODEL_IMAGE_SIZE, MODEL_IMAGE_SIZE, generator=g)
+    tabular = torch.randn(batch_size, TAB_DIM, generator=g)
+    labels = torch.arange(batch_size) % NUM_CLASSES
+    return images, tabular, labels
+
+
+# --------------------------------------------------------------------------- #
+# a) Model forward shapes + param groups
+# --------------------------------------------------------------------------- #
+def test_multimodal_forward_shapes(mm_model) -> None:
+    images, tabular, _ = _model_batch(3)
+    mm_model.eval()
+    with torch.no_grad():
+        logits = mm_model(images, tabular)
+        aux_logits, fused, fmap = mm_model.forward_with_aux(images, tabular)
+
+    feat_hw = MODEL_IMAGE_SIZE // 32
+    assert logits.shape == (3, NUM_CLASSES)
+    assert aux_logits.shape == (3, NUM_CLASSES)
+    assert fused.shape == (3, FUSION_DIM)
+    assert fmap.shape == (3, CONVNEXT_TINY_DIM, feat_hw, feat_hw)
+    assert torch.allclose(logits, aux_logits)
+    for t in (logits, fused, fmap):
+        assert t.dtype == torch.float32 and torch.isfinite(t).all()
+
+
+def test_image_only_forward_shapes(image_only_model) -> None:
+    images, tabular, _ = _model_batch(2)
+    image_only_model.eval()
+    with torch.no_grad():
+        logits = image_only_model(images)
+        logits_ignoring_tab = image_only_model(images, tabular)
+        aux_logits, emb, fmap = image_only_model.forward_with_aux(images)
+    assert logits.shape == (2, NUM_CLASSES)
+    assert torch.allclose(logits, logits_ignoring_tab)
+    assert torch.allclose(logits, aux_logits)
+    assert emb.shape == (2, CONVNEXT_TINY_DIM)
+    assert fmap.shape == (2, CONVNEXT_TINY_DIM, 2, 2)
+    assert torch.isfinite(logits).all()
+
+
+def test_gated_fusion_gate_is_a_valid_mixture() -> None:
+    torch.manual_seed(0)
+    fusion = GatedFusion(img_dim=10, tab_dim=4, fusion_dim=8, dropout=0.0)
+    fused, gate = fusion(torch.randn(5, 10), torch.randn(5, 4), return_gate=True)
+    assert fused.shape == (5, 8) and gate.shape == (5, 8)
+    assert ((gate > 0) & (gate < 1)).all()
+
+
+def _assert_groups_partition_and_get_grads(model: nn.Module, groups: list[dict]) -> None:
+    trainable = {id(p) for p in model.parameters() if p.requires_grad}
+    grouped = [id(p) for g in groups for p in g["params"]]
+    assert len(grouped) == len(set(grouped)), "a parameter appears in two groups"
+    assert set(grouped) == trainable, "param groups must cover all trainable params"
+    for g in groups:
+        grads = [p.grad for p in g["params"]]
+        assert all(gr is not None for gr in grads), f"missing grads in {g['name']}"
+        assert all(torch.isfinite(gr).all() for gr in grads), f"non-finite grads in {g['name']}"
+        assert sum(float(gr.abs().sum()) for gr in grads) > 0, f"zero grads in {g['name']}"
+
+
+def test_multimodal_param_groups_differential_lr_and_gradients(mm_model) -> None:
+    groups = mm_model.get_param_groups(backbone_lr=1e-5, head_lr=1e-3, weight_decay=0.05)
+    by_name = {g["name"]: g for g in groups}
+    assert set(by_name) == {"backbone", "backbone_no_decay", "head", "head_no_decay"}
+    assert by_name["backbone"]["lr"] == by_name["backbone_no_decay"]["lr"] == 1e-5
+    assert by_name["head"]["lr"] == by_name["head_no_decay"]["lr"] == 1e-3
+    assert by_name["backbone_no_decay"]["weight_decay"] == 0.0
+    assert by_name["head"]["weight_decay"] == 0.05
+
+    images, tabular, labels = _model_batch(2)
+    mm_model.train()
+    mm_model.zero_grad(set_to_none=True)
+    F.cross_entropy(mm_model(images, tabular), labels).backward()
+    _assert_groups_partition_and_get_grads(mm_model, groups)
+
+    optimizer = torch.optim.AdamW(groups)  # groups are directly usable by an optimizer
+    optimizer.step()
+    mm_model.zero_grad(set_to_none=True)
+
+
+def test_image_only_param_groups_and_gradients(image_only_model) -> None:
+    groups = image_only_model.get_param_groups(backbone_lr=1e-5, head_lr=1e-3)
+    images, _, labels = _model_batch(2)
+    image_only_model.train()
+    image_only_model.zero_grad(set_to_none=True)
+    F.cross_entropy(image_only_model(images), labels).backward()
+    _assert_groups_partition_and_get_grads(image_only_model, groups)
+    image_only_model.zero_grad(set_to_none=True)
+
+
+def test_freeze_backbone_removes_backbone_groups(mm_model) -> None:
+    mm_model.freeze_backbone(True)
+    try:
+        names = {g["name"] for g in mm_model.get_param_groups(1e-5, 1e-3)}
+        assert names == {"head", "head_no_decay"}
+    finally:
+        mm_model.freeze_backbone(False)
+
+
+def test_models_build_from_repo_config_offline() -> None:
+    cfg = _load_train_config()
+    assert cfg["model"]["backbone"] == "convnext_tiny" and cfg["model"]["pretrained"] is True
+    model = MultimodalLesionNet.from_config(cfg, num_tabular_features=TAB_DIM, pretrained=False)
+    assert model.num_classes == cfg["model"]["num_classes"] == NUM_CLASSES
+    assert model.fusion_dim == cfg["model"]["fusion_dim"]
+    model.eval()
+    images, tabular, _ = _model_batch(1)  # batch size 1 works (LayerNorm, no BatchNorm)
+    with torch.no_grad():
+        assert model(images, tabular).shape == (1, NUM_CLASSES)
+
+
+# --------------------------------------------------------------------------- #
+# b) Losses
+# --------------------------------------------------------------------------- #
+def _logits_and_targets(n: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
+    g = torch.Generator().manual_seed(2)
+    logits = (3 * torch.randn(n, NUM_CLASSES, generator=g)).requires_grad_(True)
+    return logits, torch.arange(n) % NUM_CLASSES
+
+
+def _class_weights() -> torch.Tensor:
+    labels = np.array([5] * 60 + [4] * 12 + [2] * 10 + [1] * 6 + [0] * 4 + [6] * 2 + [3] * 1)
+    return compute_class_weights(labels, NUM_CLASSES, strategy="inverse_sqrt_freq")
+
+
+@pytest.mark.parametrize("weighted", [False, True], ids=["unweighted", "class_weighted"])
+def test_focal_loss_finite_scalar_with_gradients(weighted: bool) -> None:
+    logits, targets = _logits_and_targets()
+    loss = FocalLoss(gamma=2.0, alpha=_class_weights() if weighted else None)(logits, targets)
+    assert loss.ndim == 0 and torch.isfinite(loss) and loss.item() > 0
+    loss.backward()
+    assert torch.isfinite(logits.grad).all() and logits.grad.abs().sum() > 0
+
+
+def test_focal_loss_gamma_zero_matches_cross_entropy() -> None:
+    logits, targets = _logits_and_targets()
+    w = _class_weights()
+    assert torch.allclose(FocalLoss(gamma=0.0)(logits, targets), F.cross_entropy(logits, targets))
+    assert torch.allclose(
+        FocalLoss(gamma=0.0, alpha=w, reduction="sum")(logits, targets),
+        F.cross_entropy(logits, targets, weight=w, reduction="sum"),
+    )
+
+
+def test_focal_loss_down_weights_easy_examples() -> None:
+    easy = torch.tensor([[8.0, 0, 0, 0, 0, 0, 0]])
+    hard = torch.tensor([[0.0, 0, 0, 0, 0, 0, 0]])
+    target = torch.tensor([0])
+    focal, ce = FocalLoss(gamma=2.0), nn.CrossEntropyLoss()
+    assert focal(easy, target) / ce(easy, target) < focal(hard, target) / ce(hard, target)
+    assert (FocalLoss(reduction="none")(easy.repeat(3, 1), target.repeat(3))).shape == (3,)
+
+
+def test_focal_loss_is_stable_for_extreme_logits() -> None:
+    logits = torch.tensor([[1e4, -1e4, 0, 0, 0, 0, 0], [-1e4, 1e4, 0, 0, 0, 0, 0]])
+    logits.requires_grad_(True)
+    loss = FocalLoss(gamma=2.0)(logits, torch.tensor([0, 0]))  # one perfect, one awful
+    loss.backward()
+    assert torch.isfinite(loss) and torch.isfinite(logits.grad).all()
+
+
+@pytest.mark.parametrize("loss_type", ["focal", "weighted_ce"])
+@pytest.mark.parametrize("use_weights", [False, True], ids=["no_weights", "weights"])
+def test_build_loss_variants(loss_type: str, use_weights: bool) -> None:
+    cfg = {"loss": {"type": loss_type, "focal_gamma": 2.0, "use_class_weights": use_weights}}
+    criterion = build_loss(cfg, class_weights=_class_weights() if use_weights else None)
+    assert isinstance(criterion, FocalLoss if loss_type == "focal" else nn.CrossEntropyLoss)
+    logits, targets = _logits_and_targets()
+    loss = criterion(logits, targets)
+    assert loss.ndim == 0 and torch.isfinite(loss)
+    loss.backward()
+    assert torch.isfinite(logits.grad).all() and logits.grad.abs().sum() > 0
+
+
+def test_build_loss_from_repo_config_and_errors() -> None:
+    cfg = _load_train_config()
+    criterion = build_loss(cfg, class_weights=_class_weights())
+    assert isinstance(criterion, FocalLoss)
+    assert criterion.gamma == cfg["loss"]["focal_gamma"] == 2.0
+    assert criterion.alpha is not None and criterion.alpha.shape == (NUM_CLASSES,)
+
+    with pytest.raises(ValueError, match="class_weights"):
+        build_loss({"type": "focal", "use_class_weights": True})
+    with pytest.raises(ValueError, match="loss type"):
+        build_loss({"type": "hinge"})
+
+
+# --------------------------------------------------------------------------- #
+# c) Calibration
+# --------------------------------------------------------------------------- #
+def _synthetic_logits(scale: float, n: int = 3000, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Labels sampled from softmax(true_logits); returned logits = true_logits * scale.
+    scale > 1 -> over-confident, scale < 1 -> under-confident."""
+    rng = np.random.default_rng(seed)
+    true_logits = rng.normal(0.0, 2.0, size=(n, NUM_CLASSES))
+    p = np.exp(true_logits - true_logits.max(1, keepdims=True))
+    p /= p.sum(1, keepdims=True)
+    labels = np.array([rng.choice(NUM_CLASSES, p=row) for row in p])
+    return true_logits * scale, labels
+
+
+def _softmax(x: np.ndarray) -> np.ndarray:
+    e = np.exp(x - x.max(1, keepdims=True))
+    return e / e.sum(1, keepdims=True)
+
+
+@pytest.mark.parametrize(
+    ("scale", "expect_t_above_one"), [(3.0, True), (0.4, False)], ids=["over", "under"]
+)
+def test_temperature_scaling_improves_miscalibrated_logits(
+    scale: float, expect_t_above_one: bool
+) -> None:
+    logits, labels = _synthetic_logits(scale)
+    ece_before = compute_ece(_softmax(logits), labels, n_bins=15).ece
+    nll_before = negative_log_likelihood(logits, labels)
+
+    scaler = TemperatureScaler().fit(logits, labels, max_iter=100, lr=0.01)
+    calibrated = scaler.predict_proba(logits)
+    ece_after = compute_ece(calibrated, labels, n_bins=15).ece
+    nll_after = negative_log_likelihood(scaler.transform(logits), labels)
+
+    assert np.isfinite(scaler.temperature) and scaler.temperature > 0
+    assert (scaler.temperature > 1.0) is expect_t_above_one
+    assert scaler.temperature == pytest.approx(scale, rel=0.25)  # recovers the distortion
+    assert nll_after <= nll_before + 1e-9 and np.isfinite(nll_after)
+    assert scaler.nll_after_ == pytest.approx(nll_after, rel=1e-6)
+    assert ece_after <= ece_before and 0.0 <= ece_after <= 1.0
+    np.testing.assert_array_equal(calibrated.argmax(1), logits.argmax(1))  # accuracy kept
+
+
+def test_temperature_scaler_types_and_save_load(tmp_path) -> None:
+    logits, labels = _synthetic_logits(2.0, n=500)
+    scaler = TemperatureScaler().fit(torch.from_numpy(logits), torch.from_numpy(labels))
+
+    t_logits = torch.from_numpy(logits).float()
+    assert isinstance(scaler.transform(t_logits), torch.Tensor)
+    assert isinstance(scaler.transform(logits), np.ndarray)
+    probs_t = scaler.predict_proba(t_logits)
+    assert torch.allclose(probs_t.sum(1), torch.ones(len(logits)), atol=1e-5)
+    assert torch.allclose(scaler(t_logits), t_logits / scaler.temperature)
+
+    loaded = TemperatureScaler.load(scaler.save(tmp_path / "temperature.json"))
+    assert loaded.temperature == pytest.approx(scaler.temperature)
+    np.testing.assert_allclose(loaded.predict_proba(logits), scaler.predict_proba(logits))
+
+    with pytest.raises(ValueError):
+        TemperatureScaler(temperature=0.0)
+
+
+def test_compute_ece_bounds_and_bins() -> None:
+    n, n_bins = 200, 15
+    labels = np.arange(n) % NUM_CLASSES
+    perfect = np.eye(NUM_CLASSES)[labels]
+    wrong = np.eye(NUM_CLASSES)[(labels + 1) % NUM_CLASSES]
+    assert compute_ece(perfect, labels, n_bins).ece == pytest.approx(0.0)
+    assert compute_ece(wrong, labels, n_bins).ece == pytest.approx(1.0)
+
+    rng = np.random.default_rng(0)
+    res = compute_ece(_softmax(rng.normal(size=(n, NUM_CLASSES))), labels, n_bins)
+    assert 0.0 <= res.ece <= 1.0 and 0.0 <= res.mce <= 1.0
+    assert res.bin_edges.shape == (n_bins + 1,)
+    assert res.bin_confidences.shape == res.bin_accuracies.shape == res.bin_counts.shape
+    assert res.bin_counts.shape == (n_bins,) and res.bin_counts.sum() == n
+    assert np.all((res.bin_accuracies >= 0) & (res.bin_accuracies <= 1))
+
+
+def test_compute_ece_known_value() -> None:
+    probs = np.array([[0.9, 0.1], [0.9, 0.1]])  # both conf 0.9, one correct -> acc 0.5
+    res = compute_ece(probs, np.array([0, 1]), n_bins=10)
+    assert res.ece == pytest.approx(0.4)
+    assert res.bin_counts[8] == 2  # 0.9 falls in (0.8, 0.9]
+
+
+# --------------------------------------------------------------------------- #
+# d) Tabular LightGBM baseline
+# --------------------------------------------------------------------------- #
+_SMALL_LGBM = {"n_estimators": 30, "min_child_samples": 2, "num_leaves": 7, "n_jobs": 1}
+
+
+def _tabular_data(n_per_class: int = 20, drop_class: int | None = None, seed: int = 0):
+    rng = np.random.default_rng(seed)
+    classes = [c for c in range(NUM_CLASSES) if c != drop_class]
+    y = np.repeat(classes, n_per_class)
+    X = rng.normal(size=(len(y), 6)).astype(np.float32)
+    X[:, 0] += y * 1.5  # learnable signal
+    return X, y
+
+
+def test_lightgbm_baseline_fit_predict_save_load(tmp_path) -> None:
+    X, y = _tabular_data()
+    X_val, y_val = _tabular_data(n_per_class=5, seed=1)
+    model = TabularLightGBMBaseline(NUM_CLASSES, params=_SMALL_LGBM, early_stopping_rounds=10)
+    model.fit(X, y, X_val, y_val)
+
+    proba = model.predict_proba(X_val)
+    assert proba.shape == (len(X_val), NUM_CLASSES)
+    assert np.isfinite(proba).all() and (proba >= 0).all()
+    np.testing.assert_allclose(proba.sum(1), 1.0, atol=1e-6)
+    preds = model.predict(X_val)
+    assert preds.shape == (len(X_val),) and set(preds) <= set(range(NUM_CLASSES))
+    assert (model.predict(X) == y).mean() > 0.5  # far above 1/7 chance
+
+    loaded = TabularLightGBMBaseline.load(model.save(tmp_path / "lgbm.joblib"))
+    np.testing.assert_allclose(loaded.predict_proba(X_val), proba)
+
+
+def test_lightgbm_baseline_handles_absent_class_and_unfitted() -> None:
+    X, y = _tabular_data(drop_class=3)
+    model = TabularLightGBMBaseline(NUM_CLASSES, params=_SMALL_LGBM).fit(X, y)
+    proba = model.predict_proba(X[:10])
+    assert proba.shape == (10, NUM_CLASSES)
+    assert (proba[:, 3] == 0).all()
+    np.testing.assert_allclose(proba.sum(1), 1.0, atol=1e-6)
+
+    with pytest.raises(RuntimeError):
+        TabularLightGBMBaseline().predict_proba(X)
+
+
+def test_baselines_build_from_repo_config() -> None:
+    cfg = _load_train_config()
+    lgbm = TabularLightGBMBaseline.from_config(cfg)
+    assert lgbm.params["n_estimators"] == cfg["baseline"]["tabular_lightgbm"]["params"][
+        "n_estimators"
+    ]
+    assert lgbm.early_stopping_rounds == cfg["baseline"]["tabular_lightgbm"][
+        "early_stopping_rounds"
+    ]
+    img = ImageOnlyConvNeXt.from_config(cfg, pretrained=False)
+    assert img.num_classes == NUM_CLASSES and img.img_dim == CONVNEXT_TINY_DIM
+    assert cfg["calibration"]["n_bins"] == 15 and cfg["calibration"]["max_iter"] == 100
