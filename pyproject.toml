@@ -25,6 +25,7 @@ dependencies = [
     "onnxruntime",
     "onnxscript",
     "mlflow",
+    "matplotlib>=3.8.0",   # evaluation plots (confusion matrix, reliability diagram)
 ]
 
 [project.optional-dependencies]

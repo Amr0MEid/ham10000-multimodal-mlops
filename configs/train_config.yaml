@@ -56,9 +56,10 @@ training:
   mixed_precision: true
   grad_clip_norm: 1.0
   early_stopping:
-    monitor: "val_macro_f1"
+    monitor: "val_macro_f1"        # validation Macro-F1 (robust to class imbalance)
     mode: "max"
     patience: 5
+    min_delta: 1.0e-4
 
 optimizer:
   name: "adamw"
@@ -67,11 +68,11 @@ optimizer:
   # small LR for the pretrained backbone, larger LR for the randomly-initialised
   # tabular MLP + gated fusion + classifier head. Norm/bias params get no weight decay.
   lr:
-    backbone: 1.0e-5
+    backbone: 1.0e-4              # pretrained ConvNeXt (10x lower than head)
     head: 1.0e-3
 
 scheduler:
-  name: "cosine"
+  name: "cosine"                  # linear warmup -> CosineAnnealingLR (stepped per epoch)
   warmup_epochs: 1
   min_lr: 1.0e-7
 
@@ -113,15 +114,27 @@ calibration:
   max_iter: 100                   # LBFGS iterations for temperature fitting
   lr: 0.01
 
+evaluation:
+  splits: ["val", "test"]         # splits scored by src.evaluate
+  dpi: 120                        # confusion_matrix.png / reliability_diagram.png
+  reference_splits: ["train", "val"]   # drift-monitoring reference population
+  reference_embeddings_filename: "reference_embeddings.parquet"  # written to data_dir (multimodal)
+
 export:
   onnx:
     enabled: true
-    opset: 17
-    filename: "model.onnx"
+    opset: 18                     # torch.export-based exporter (dynamo) targets opset >= 18
+    filename: "model.onnx"        # artifacts/multimodal/model.onnx
+    dynamic_batch: true
+    apply_temperature: false      # true -> exported logits are already divided by T
+    parity_atol: 1.0e-5           # max |torch - onnxruntime| across all 3 outputs
+    parity_batch_sizes: [1, 3]
 
 tracking:
+  backend: "mlflow"               # "mlflow" | "wandb" | "none" (falls back to none on errors)
   mlflow_tracking_uri: "sqlite:///mlflow.db"
   experiment_name: "ham10000-multimodal"
+  log_model_checkpoint: false     # best_model.pt is ~110 MB; small artifacts are always logged
   wandb:
     enabled: false
     project: "ham10000-multimodal-mlops"
