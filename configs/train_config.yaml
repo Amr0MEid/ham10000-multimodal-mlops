@@ -6,6 +6,40 @@ seed: 42
 device: "auto"            # "auto" | "cuda" | "cpu"
 artifacts_dir: "artifacts"
 
+# -----------------------------------------------------------------------------
+# Dataset / feature settings (must stay aligned with configs/data_config.yaml)
+# -----------------------------------------------------------------------------
+data:
+  data_config: "configs/data_config.yaml"
+  image_size: 224                         # == data_config.image.size
+  imagenet_mean: [0.485, 0.456, 0.406]    # == data_config.image.mean
+  imagenet_std: [0.229, 0.224, 0.225]     # == data_config.image.std
+  batch_size: 32
+  eval_batch_size: 64
+  num_workers: 4                          # set 0 for debugging on Windows
+  pin_memory: true
+
+tabular:
+  numerical: ["age"]                      # == data_config.columns.tabular.numerical
+  categorical: ["sex", "localization"]    # == data_config.columns.tabular.categorical
+  add_missing_indicator: true             # adds `age_is_missing` before median imputation
+  unknown_token: "unknown"                # NaN / empty / unseen strings normalised to this
+  preprocessor_filename: "tabular_preprocessor.joblib"   # saved under artifacts_dir
+
+augmentation:                             # train split only; val/test = Resize + Normalize
+  horizontal_flip_p: 0.5
+  vertical_flip_p: 0.5
+  random_rotate90_p: 0.5
+  affine:
+    p: 0.5
+    rotate_limit: 20                      # degrees
+    scale: [0.9, 1.1]
+    translate_percent: 0.05
+  brightness_contrast:
+    p: 0.5
+    brightness_limit: 0.1
+    contrast_limit: 0.1
+
 model:
   image_backbone:
     name: "convnext_tiny"
@@ -31,8 +65,6 @@ model:
 
 training:
   epochs: 20
-  batch_size: 32
-  num_workers: 4
   mixed_precision: true
   grad_clip_norm: 1.0
   early_stopping:
