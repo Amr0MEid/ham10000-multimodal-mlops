@@ -1,0 +1,47 @@
+# =============================================================================
+# HAM10000 — data configuration
+# =============================================================================
+
+paths:
+  raw_dir: "data/raw"                    # original HAM10000 images + metadata CSV
+  processed_dir: "data/processed"        # cleaned metadata, split assignments
+  drift_samples_dir: "data/drift_samples"  # held-out / perturbed samples for drift monitoring
+  metadata_file: "HAM10000_metadata.csv"   # relative to raw_dir
+  image_dirs:                              # relative to raw_dir; searched in order
+    - "HAM10000_images_part_1"
+    - "HAM10000_images_part_2"
+    - "images"                             # alternative flat layout
+  image_ext: ".jpg"
+
+columns:
+  image_id: "image_id"
+  group: "lesion_id"        # multiple images per lesion -> must not leak across splits
+  target: "dx"
+  tabular:
+    numerical:
+      - "age"
+    categorical:
+      - "sex"
+      - "localization"
+
+classes:
+  - "akiec"   # Actinic keratoses / intraepithelial carcinoma
+  - "bcc"     # Basal cell carcinoma
+  - "bkl"     # Benign keratosis-like lesions
+  - "df"      # Dermatofibroma
+  - "mel"     # Melanoma
+  - "nv"      # Melanocytic nevi
+  - "vasc"    # Vascular lesions
+
+image:
+  size: 224
+  mean: [0.485, 0.456, 0.406]   # ImageNet stats (ConvNeXt pretrained)
+  std: [0.229, 0.224, 0.225]
+
+split:
+  strategy: "StratifiedGroupKFold"
+  n_splits: 5
+  val_fold: 0
+  test_fold: 1
+  shuffle: true
+  random_state: 42

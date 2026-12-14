@@ -1,0 +1,75 @@
+# =============================================================================
+# ham10000-multimodal-mlops — .gitignore
+# NOTE: data/artifact paths are ROOT-ANCHORED (leading "/") on purpose so that
+#       source packages such as src/data/ are never ignored.
+# =============================================================================
+
+# ---- Data & model artifacts (root-anchored) ---------------------------------
+/data/
+/artifacts/
+
+# ---- Experiment tracking ----------------------------------------------------
+mlruns/
+mlartifacts/
+mlflow.db
+wandb/
+
+# ---- Monitoring outputs (keep the folder, ignore generated reports) ---------
+monitoring/reports/*.html
+monitoring/reports/*.json
+
+# ---- Virtual environments ---------------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+
+# ---- Python bytecode / caches -----------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# ---- Packaging / build ------------------------------------------------------
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+*.egg
+
+# ---- Testing / linting / coverage -------------------------------------------
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# ---- Jupyter ----------------------------------------------------------------
+.ipynb_checkpoints/
+
+# ---- Model binaries (exported locally; tracked via MLflow / HF Hub) ---------
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.onnx.data
+
+# ---- Gradio -----------------------------------------------------------------
+.gradio/
+flagged/
+
+# ---- Secrets / env files ----------------------------------------------------
+.env
+.env.*
+!.env.example
+
+# ---- IDE / OS ---------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

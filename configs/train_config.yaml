@@ -1,0 +1,87 @@
+# =============================================================================
+# HAM10000 — multimodal training configuration
+# =============================================================================
+
+seed: 42
+device: "auto"            # "auto" | "cuda" | "cpu"
+artifacts_dir: "artifacts"
+
+model:
+  image_backbone:
+    name: "convnext_tiny"
+    pretrained: true
+    drop_path_rate: 0.1
+    feature_dim: 768        # ConvNeXt-Tiny pooled embedding size
+    freeze_epochs: 0        # optionally freeze backbone for first N epochs
+
+  tabular_mlp:
+    hidden_dims: [64, 32]
+    out_dim: 32
+    dropout: 0.2
+    use_batchnorm: true
+
+  fusion:
+    type: "gated"           # gated fusion of image + tabular embeddings
+    hidden_dim: 256
+    dropout: 0.3
+
+  head:
+    num_classes: 7
+    dropout: 0.3
+
+training:
+  epochs: 20
+  batch_size: 32
+  num_workers: 4
+  mixed_precision: true
+  grad_clip_norm: 1.0
+  early_stopping:
+    monitor: "val_macro_f1"
+    mode: "max"
+    patience: 5
+
+optimizer:
+  name: "adamw"
+  weight_decay: 0.05
+  # Differential learning rates: small LR for pretrained backbone,
+  # larger LR for randomly-initialised tabular MLP / fusion / head.
+  lr:
+    backbone: 1.0e-5
+    tabular: 1.0e-3
+    fusion: 1.0e-3
+    head: 1.0e-3
+
+scheduler:
+  name: "cosine"
+  warmup_epochs: 1
+  min_lr: 1.0e-7
+
+loss:
+  name: "focal"             # "focal" | "weighted_ce"
+  focal:
+    gamma: 2.0
+    use_class_weights: true
+  weighted_ce:
+    class_weight_strategy: "inverse_sqrt_freq"   # "inverse_freq" | "inverse_sqrt_freq"
+    label_smoothing: 0.0
+
+calibration:
+  enabled: true
+  method: "temperature_scaling"
+  fit_on: "val"
+  max_iter: 50
+  lr: 0.01
+  n_bins: 15                # for ECE / reliability diagrams
+
+export:
+  onnx:
+    enabled: true
+    opset: 17
+    filename: "model.onnx"
+
+tracking:
+  mlflow_tracking_uri: "sqlite:///mlflow.db"
+  experiment_name: "ham10000-multimodal"
+  wandb:
+    enabled: false
+    project: "ham10000-multimodal-mlops"
