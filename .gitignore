@@ -18,6 +18,10 @@ wandb/
 monitoring/reports/*.html
 monitoring/reports/*.json
 
+# ---- Colab run outputs copied to the repo root (metrics live in artifacts/) --
+/model_comparison.csv
+/run_info.json
+
 # ---- Virtual environments ---------------------------------------------------
 .venv/
 venv/

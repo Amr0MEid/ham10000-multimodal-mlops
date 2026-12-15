@@ -56,13 +56,17 @@ Highlights:
   differential learning rates, AMP, warmup + cosine schedule.
 - **Calibrated probabilities**: temperature scaling with ECE and reliability diagrams.
 - **Portable inference**: dual-input / triple-output ONNX (`logits`, `embeddings`,
-  `cam_features`) with **< 1e-5** PyTorch↔ONNX Runtime parity; the serving stack has
-  **no PyTorch dependency**.
+  `cam_features`) with **≤ 1e-4** PyTorch↔ONNX Runtime parity (trained model: logits and
+  embeddings < 2e-6). The serving stack has **no PyTorch dependency**.
 - **Explainability**: gradient-free **EigenCAM** heatmaps computed from ONNX outputs.
 - **Production loop**: Gradio app → Parquet prediction logs (optionally mirrored to a Hugging
   Face Dataset) → **Evidently** drift reports on metadata, predictions and fused embeddings →
   weekly GitHub Actions job.
 - **Reproducible**: typed YAML configs, Pandera validation, MLflow tracking, 122 offline tests.
+
+**Results** (Colab Pro GPU, lesion-grouped held-out test split, [details](#9-benchmark-results)):
+multimodal fusion Macro-F1 **0.784** (melanoma F1 0.68) · image-only 0.774 (melanoma F1 0.60)
+· tabular-only LightGBM 0.232. Calibrated test ECE is 0.031 for fusion and 0.024 for image-only.
 
 ## 2. Clinical & MLOps challenges
 
@@ -273,19 +277,54 @@ and ROC-AUC, NLL, ECE/MCE before and after calibration, per-class metrics),
 
 ## 9. Benchmark results
 
-> [!NOTE]
-> **Pending full Colab Pro GPU training.** The pipeline has been verified end to end on CPU
-> with synthetic data (see [Testing](#14-testing)). Real HAM10000 numbers will be filled in from
-> `artifacts/<model_type>/eval_report.json` after running
-> [`02_colab_training.ipynb`](notebooks/02_colab_training.ipynb).
+All three models were trained on a **Colab Pro GPU** with
+[`02_colab_training.ipynb`](notebooks/02_colab_training.ipynb), using the lesion-grouped split
+(train 6,004 / val 2,014 / test 1,997 images, zero shared lesions) and a single seed (42).
+Numbers come from `artifacts/<model_type>/eval_report.json`. Image models use 224 px and
+20 epochs each (about 12.8 min of training per model).
 
-Held-out **test split** (lesion-grouped, ≈ 20% of lesions), calibrated probabilities:
+**Held-out test split** (calibrated probabilities; best value per column in bold):
 
-| Model | Macro-F1 | Balanced Acc. | Weighted-F1 | OvR PR-AUC | Mel. recall | ECE (pre → post T) |
+| Model | Macro-F1 | Balanced Acc. | Weighted-F1 | Accuracy | Macro PR-AUC (OvR) | Macro ROC-AUC | Mel. recall | Mel. F1 | ECE (pre → post T) | NLL (pre → post T) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Tabular-only (LightGBM) | 0.232 | 0.339 | 0.496 | 0.414 | 0.252 | 0.767 | 0.205 | 0.223 | 0.075 (no T) | 1.468 |
+| Image-only (ConvNeXt-Tiny) | 0.774 | **0.777** | 0.849 | 0.847 | **0.848** | **0.973** | 0.658 | 0.601 | 0.064 → **0.024** | 0.472 → 0.415 |
+| **Multimodal gated fusion** | **0.784** | 0.769 | **0.874** | **0.874** | 0.830 | 0.969 | **0.680** | **0.679** | **0.020** → 0.031 | 0.416 → **0.415** |
+
+**Validation split** (used for early stopping and for fitting the temperature):
+
+| Model | Macro-F1 | Balanced Acc. | Macro PR-AUC | ECE (pre → post T) | Temperature T | Best epoch |
 |---|---|---|---|---|---|---|
-| Tabular-only (LightGBM) | ⏳ pending | ⏳ pending | ⏳ pending | ⏳ pending | ⏳ pending | n/a |
-| Image-only (ConvNeXt-Tiny) | ⏳ pending | ⏳ pending | ⏳ pending | ⏳ pending | ⏳ pending | ⏳ → ⏳ |
-| **Multimodal gated fusion** | ⏳ pending | ⏳ pending | ⏳ pending | ⏳ pending | ⏳ pending | ⏳ → ⏳ |
+| Tabular-only (LightGBM) | 0.200 | 0.271 | 0.236 | 0.090 | n/a | 64 boosting rounds |
+| Image-only (ConvNeXt-Tiny) | **0.724** | **0.722** | **0.781** | 0.075 → **0.019** | 1.673 | 16 / 20 |
+| Multimodal gated fusion | 0.707 | 0.689 | 0.777 | 0.026 → 0.027 | 1.167 | 20 / 20 |
+
+Per-class **test F1** (support in brackets):
+
+| Model | akiec (68) | bcc (85) | bkl (226) | df (28) | mel (219) | nv (1336) | vasc (35) |
+|---|---|---|---|---|---|---|---|
+| Tabular-only | 0.190 | 0.207 | 0.224 | 0.100 | 0.223 | 0.641 | 0.039 |
+| Image-only | 0.618 | 0.766 | 0.758 | **0.808** | 0.601 | 0.921 | **0.944** |
+| Multimodal | **0.633** | **0.837** | **0.772** | 0.750 | **0.679** | **0.940** | 0.877 |
+
+**Interpretation:**
+- **Metadata alone is weak, images carry the signal.** Tabular-only LightGBM reaches Macro-F1
+  0.23, only about twice the 0.11 of always predicting `nv`. Both image models reach 0.77–0.78,
+  which matches the EDA: age and site are informative but far from sufficient.
+- **Fusion helps the main clinical target, but the overall gain is small and mixed.** On the test
+  split the multimodal model is best on Macro-F1 (+1.0 pt), weighted-F1 (+2.4), accuracy (+2.8)
+  and especially **melanoma**: F1 0.60 → 0.68, with precision 0.55 → 0.68 at similar recall.
+  The image-only model is slightly better on balanced accuracy, PR-AUC and validation Macro-F1,
+  and on the tiny `df` (28) and `vasc` (35) classes. With one seed and these class sizes,
+  1–2 point differences are within run-to-run noise, so we do **not** claim fusion is
+  significantly better overall.
+- **Calibration.** The image-only model was over-confident (T = 1.67), and temperature scaling
+  cut its test ECE from 0.064 to 0.024. The multimodal model was already well calibrated before
+  scaling (ECE 0.020, T = 1.17). Its T minimises validation NLL (NLL is unchanged at 0.415), but
+  binned ECE rises slightly to 0.031. 15-bin ECE on about 2k samples is noisy, so both models end
+  up well calibrated.
+- **Headroom.** The multimodal model's best epoch was the last one (20/20), so a longer schedule
+  is the obvious next experiment, along with multi-seed runs or 5-fold CV reporting mean ± std.
 
 Reference point: always predicting `nv` gives ≈ 67% accuracy but Macro-F1 ≈ 0.11.
 
@@ -296,8 +335,21 @@ Reference point: always predicting `nv` gives ≈ 67% accuracy but Macro-F1 ≈ 
 `torch.export`-based exporter:
 - opset 18, dynamic `batch` axis;
 - validated with `onnx.checker.check_model(full_check=True)`;
-- checked against ONNX Runtime at batch sizes 1 and 3, requiring **max |Δ| < 1e-5 on all three
-  outputs** (typical: ~2e-6 for logits, ~4e-6 for features).
+- checked against ONNX Runtime at batch sizes 1 and 3 on all three outputs, with tolerance
+  `export.onnx.parity_atol` (**1e-4**).
+
+Measured parity for the trained 224 px model (`artifacts/multimodal/onnx_export.json`):
+
+| Output | Shape | Max \|PyTorch − ONNX Runtime\| |
+|---|---|---|
+| `logits` | (B, 7) | **1.7e-6** |
+| `embeddings` | (B, 256) | **1.3e-6** |
+| `cam_features` | (B, 768, 7, 7) | **3.4e-5** (batch 1), 2.9e-5 (batch 3) |
+
+Logits and embeddings agree to under 2e-6, so predictions and logged embeddings are effectively
+identical. The raw, un-normalised last-stage feature maps pick up a little more float32
+accumulation error across 18 ConvNeXt blocks, which is why the production tolerance is 1e-4. The
+random-init 64 px models in the unit tests still meet the stricter 1e-5.
 
 Classes, image size, normalisation, tabular feature names and the temperature are embedded in the
 ONNX metadata and in `onnx_export.json`. Logits are exported **uncalibrated** by default (apply
@@ -391,7 +443,7 @@ pytest tests/ -v          # 122 tests, ~2 min on CPU, no network, no real data r
 |---|---|---|
 | `test_lesion_leakage.py` | 40 | Zero lesion overlap, same-lesion co-location, Pandera failures, missing/empty/corrupt/truncated images |
 | `test_multimodal_shapes.py` | 51 | Train-only preprocessing, transforms, DataLoader alignment, model shapes and gradients, focal loss, temperature scaling, ECE, LightGBM |
-| `test_onnx_parity.py` | 10 | ONNX checker, dynamic batch, < 1e-5 parity on all outputs, offline train → evaluate → export for all three model types |
+| `test_onnx_parity.py` | 10 | ONNX checker, dynamic batch, < 1e-5 parity on all outputs (random-init models), offline train → evaluate → export for all three model types |
 | `test_app_monitoring.py` | 21 | ONNX bundle inference, EigenCAM localisation, app build and logging, HF upload (mocked), torch-free serving, drift detection / no false drift |
 
 All backbones in tests use `pretrained=False` and `HF_HUB_OFFLINE=1`. Synthetic JPEGs are
@@ -404,7 +456,8 @@ generated in `tmp_path`.
 - Metadata can act as a shortcut (site and age partly encode the data source), which is why
   tabular-only and image-only baselines and drift monitoring are part of the design.
 - EigenCAM is class-agnostic saliency, not proof of the model's reasoning.
-- Benchmark numbers are pending the full GPU run (Section 9).
+- Benchmarks come from a single seed and one lesion-grouped split (Section 9). Multi-seed or
+  cross-validated estimates are needed before claiming small differences between models.
 
 **Dataset.** HAM10000 is distributed via the
 [Harvard Dataverse](https://doi.org/10.7910/DVN/DBW86T) under a non-commercial Creative Commons
