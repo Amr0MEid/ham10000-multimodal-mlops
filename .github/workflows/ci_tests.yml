@@ -1,0 +1,66 @@
+name: CI tests
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUNBUFFERED: "1"
+  # Tests are fully offline: never download timm weights, no update checks / telemetry.
+  HF_HUB_OFFLINE: "1"
+  NO_ALBUMENTATIONS_UPDATE: "1"
+  MLFLOW_DISABLE_AGENT_HINT: "1"
+  GRADIO_ANALYTICS_ENABLED: "False"
+  MPLBACKEND: Agg
+
+jobs:
+  lint-and-test:
+    name: Ruff + pytest (Python 3.12, CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install CPU-only PyTorch
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install project with dev, app and monitoring extras
+        # torch/torchvision are already satisfied by the CPU wheels above.
+        run: pip install -e ".[dev,app,monitoring]"
+
+      - name: Show key package versions
+        run: |
+          python - <<'EOF'
+          import importlib.metadata as md
+          for pkg in ("torch", "timm", "onnx", "onnxruntime", "scikit-learn", "pandera",
+                      "lightgbm", "gradio", "evidently", "mlflow"):
+              print(f"{pkg:>14} {md.version(pkg)}")
+          EOF
+
+      - name: Lint (ruff)
+        run: ruff check src tests app monitoring notebooks
+
+      - name: Test (pytest)
+        run: pytest tests/ -v --durations=10

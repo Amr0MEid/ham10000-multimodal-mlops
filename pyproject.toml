@@ -33,6 +33,7 @@ dev = ["pytest", "ruff"]
 app = ["gradio>=5.0.0", "matplotlib>=3.8.0", "huggingface-hub"]
 monitoring = ["evidently>=0.6.0"]
 tracking = ["wandb>=0.18.0"]
+notebooks = ["ipykernel", "nbclient", "nbformat"]
 
 [tool.setuptools.packages.find]
 where = ["."]
