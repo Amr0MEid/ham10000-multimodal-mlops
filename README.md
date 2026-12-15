@@ -5,11 +5,11 @@
 tested MLOps pipeline: data validation → training → calibration → ONNX → Gradio/Docker →
 drift monitoring → CI/CD.**
 
-[![CI tests](https://github.com/<your-github-user>/ham10000-multimodal-mlops/actions/workflows/ci_tests.yml/badge.svg)](https://github.com/<your-github-user>/ham10000-multimodal-mlops/actions/workflows/ci_tests.yml)
-[![Drift monitor](https://github.com/<your-github-user>/ham10000-multimodal-mlops/actions/workflows/drift_monitor.yml/badge.svg)](https://github.com/<your-github-user>/ham10000-multimodal-mlops/actions/workflows/drift_monitor.yml)
+[![CI tests](https://github.com/Amr0MEid/ham10000-multimodal-mlops/actions/workflows/ci_tests.yml/badge.svg)](https://github.com/Amr0MEid/ham10000-multimodal-mlops/actions/workflows/ci_tests.yml)
+[![Drift monitor](https://github.com/Amr0MEid/ham10000-multimodal-mlops/actions/workflows/drift_monitor.yml/badge.svg)](https://github.com/Amr0MEid/ham10000-multimodal-mlops/actions/workflows/drift_monitor.yml)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![Tests](https://img.shields.io/badge/tests-122%20passing-brightgreen)
-![License](https://img.shields.io/badge/license-MIT-lightgrey)
+[![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
 > [!WARNING]
 > Research and education project. **Not a medical device** and not intended for diagnosis.
@@ -158,7 +158,7 @@ ham10000-multimodal-mlops/
 Requires **Python ≥ 3.10**. CI and Docker use 3.12; development was verified on 3.14.
 
 ```bash
-git clone https://github.com/<your-github-user>/ham10000-multimodal-mlops.git
+git clone https://github.com/Amr0MEid/ham10000-multimodal-mlops.git
 cd ham10000-multimodal-mlops
 python -m venv .venv
 source .venv/bin/activate            # Windows: .\.venv\Scripts\activate
@@ -186,8 +186,13 @@ python -m app.app                                    # http://127.0.0.1:7860
 ```
 
 On a GPU-less laptop, use **[`notebooks/02_colab_training.ipynb`](notebooks/02_colab_training.ipynb)**
-on Colab Pro. It installs the repo, downloads HAM10000 (Kaggle token or a zip on Drive),
-trains and evaluates all three models, exports ONNX, and copies artifacts back to Drive.
+([open in Colab](https://colab.research.google.com/github/Amr0MEid/ham10000-multimodal-mlops/blob/main/notebooks/02_colab_training.ipynb))
+on Colab Pro. It clones the repo and downloads HAM10000 **directly on the Colab VM** through the
+Kaggle API, using `kaggle.json` from `MyDrive/kaggle.json` or a file upload, so the 2.6 GB
+dataset never touches your laptop. It then trains and evaluates all three models, exports ONNX,
+and copies `artifacts/` + `data/processed/reference_embeddings.parquet` to
+`MyDrive/ham10000_artifacts/`, laid out like the repo so it can be dropped into your local
+repo root.
 
 ## 6. Data pipeline & StratifiedGroupKFold
 
@@ -409,4 +414,4 @@ license. Review its terms before use. Data files are never committed to this rep
 > multi-source dermatoscopic images of common pigmented skin lesions.* Sci. Data 5, 180161
 > (2018). https://doi.org/10.1038/sdata.2018.161
 
-**Code license:** MIT.
+**Code license:** [MIT](LICENSE).
